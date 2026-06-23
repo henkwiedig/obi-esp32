@@ -5,7 +5,7 @@
  * 1. Serial bridge mode: Communicate with PC via USB serial using OBI protocol
  * 2. Web server mode: Browser-based interface for standalone diagnostics
  * 3. Support Makita LXT 18V battery protocol via modified OneWire
- * 4. WiFi configuration via captive portal on first boot
+ * 4. Creates its own WiFi access point (SoftAP) for the web interface
  *
  * HARDWARE CONFIGURATION:
  * - ESP32-C3 Super Mini
@@ -30,6 +30,7 @@
 
 #ifdef ENABLE_WEB_SERVER
 #include <WiFi.h>
+#include <DNSServer.h>
 #include <WebServer.h>
 #include <ArduinoJson.h>
 #include <ArduinoOTA.h>
@@ -53,14 +54,15 @@
 #define ENABLE_PIN 4
 #endif
 
-// WiFi credentials (for web server mode)
-#ifndef WIFI_SSID
-#define WIFI_SSID "YourSSID"
+// Access point name (for web server mode).
+// The ESP32 creates its own open WiFi network; connect to it and a captive
+// portal will pop up automatically (or browse to http://192.168.4.1).
+#ifndef AP_SSID
+#define AP_SSID "Makita-OBI"
 #endif
 
-#ifndef WIFI_PASS
-#define WIFI_PASS "YourPassword"
-#endif
+// DNS port for the captive portal
+#define DNS_PORT 53
 
 // Nibble swap helper
 #define SWAP_NIBBLES(x) (((x) & 0x0F) << 4 | ((x) & 0xF0) >> 4)
@@ -70,6 +72,7 @@ OneWire<ONEWIRE_PIN> makita;
 
 #ifdef ENABLE_WEB_SERVER
 WebServer server(80);
+DNSServer dnsServer;
 #endif
 
 // Battery data structure
@@ -134,26 +137,26 @@ void setup() {
 
 #ifdef ENABLE_WEB_SERVER
     Serial.println("Mode: Web Server + Serial Bridge");
-    Serial.println("Connecting to WiFi...");
+    Serial.println("Starting WiFi access point...");
 
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    WiFi.mode(WIFI_AP);
+    bool apOk = WiFi.softAP(AP_SSID);  // open network, no password
 
-    int attempts = 0;
-    while (WiFi.status() != WL_CONNECTED && attempts < 30) {
-        delay(500);
-        Serial.print(".");
-        attempts++;
-    }
+    if (apOk) {
+        IPAddress apIP = WiFi.softAPIP();
+        Serial.print("Access point started: ");
+        Serial.println(AP_SSID);
+        Serial.print("Connect and browse to http://");
+        Serial.println(apIP);
 
-    if (WiFi.status() == WL_CONNECTED) {
-        Serial.println();
-        Serial.print("Connected! IP: ");
-        Serial.println(WiFi.localIP());
+        // Captive portal: answer all DNS queries with the AP IP so connecting
+        // devices automatically open the web interface.
+        dnsServer.start(DNS_PORT, "*", apIP);
+
         setupOTA();
         setupWebServer();
     } else {
-        Serial.println();
-        Serial.println("WiFi failed - Serial bridge only");
+        Serial.println("Access point failed - Serial bridge only");
     }
 #else
     Serial.println("Mode: Serial Bridge Only");
@@ -168,6 +171,7 @@ void setup() {
 void loop() {
 #ifdef ENABLE_WEB_SERVER
     ArduinoOTA.handle();
+    dnsServer.processNextRequest();
     server.handleClient();
 #endif
     processSerialCommand();
@@ -645,12 +649,20 @@ void handleApiReset() {
     server.send(200, "application/json", "{\"success\":true}");
 }
 
+void handleCaptivePortal() {
+    // Redirect any unknown request (OS connectivity checks, etc.) to the
+    // web interface so the captive portal opens automatically.
+    server.sendHeader("Location", "http://192.168.4.1/", true);
+    server.send(302, "text/plain", "");
+}
+
 void setupWebServer() {
     server.on("/", HTTP_GET, handleRoot);
     server.on("/api/read", HTTP_GET, handleApiRead);
     server.on("/api/voltages", HTTP_GET, handleApiVoltages);
     server.on("/api/leds", HTTP_GET, handleApiLeds);
     server.on("/api/reset", HTTP_GET, handleApiReset);
+    server.onNotFound(handleCaptivePortal);
 
     server.begin();
     Serial.println("Web server started on port 80");
